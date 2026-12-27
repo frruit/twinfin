@@ -44,6 +44,7 @@ ICON_FILE = DATA_HOME / "icons/hicolor/scalable/apps/twinfin.svg"
 ROUTE_UNIT = Path(os.environ.get("TWINFIN_ROUTE_UNIT")  # only the tests set this
                   or "/etc/systemd/system/twinfin-route.service")
 LOCK_FILE = Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()) / "twinfin.lock"
+CLEAN_COPY = LOCK_FILE.with_name("twinfin-tunnel.conf")
 NETNS_DIR = "/run/netns"
 MARKER = "X-Twinfin=true"
 BACKUP_SUFFIX = ".twinfin-backup"
@@ -111,11 +112,31 @@ def setup(args):
     print(L("Saved: ", "Gespeichert: ") + str(CONFIG_FILE))
 
 
+def readable_config(path):
+    """The config in a form vopono can read.
+
+    vopono 1.0.2 fails on empty "#" lines, which some providers put into their files.
+    In that case it gets a copy without comments, kept in memory until logout.
+    """
+    try:
+        text = Path(path).read_text()
+    except OSError as error:
+        raise Problem(L(f"Cannot read the WireGuard config: {error}",
+                        f"WireGuard-Datei nicht lesbar: {error}"))
+    if not any(line.lstrip().startswith("#") for line in text.splitlines()):
+        return path
+    kept = [line for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    fd = os.open(CLEAN_COPY, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write("\n".join(kept) + "\n")
+    return str(CLEAN_COPY)
+
+
 def vopono_command(config, command):
     if not config["wireguard"]:
         raise Problem(L("No tunnel configured yet. Run: twinfin setup FILE.conf",
                         "Noch kein Tunnel eingerichtet. Zuerst: twinfin setup DATEI.conf"))
-    return ["vopono", "exec", "--custom", config["wireguard"], "--protocol", "wireguard",
+    return ["vopono", "exec", "--custom", readable_config(config["wireguard"]), "--protocol", "wireguard",
             "--custom-netns-name", config["channel"], command]
 
 
@@ -601,7 +622,7 @@ def uninstall(config):
     close_tunnel(config)
     for path in own_entries():
         restore_desktop(path)
-    for path in (BIN_LINK, AUTOSTART, DESKTOP_FILE, ICON_FILE, CONFIG_FILE):
+    for path in (BIN_LINK, AUTOSTART, DESKTOP_FILE, ICON_FILE, CONFIG_FILE, CLEAN_COPY):
         path.unlink(missing_ok=True)
     refresh_desktop()
     if not any(APPS_DIR.glob("*.desktop")):  # caches without any entry are leftovers

@@ -132,6 +132,17 @@ class CommandLine(unittest.TestCase):
         self.assertIn("[vpn]", out)
         self.assertIn("[demo 'cost$$5']", self.run_it("run", "--", "demo", "cost$5"))
 
+    def test_comments_are_removed_for_vopono(self):
+        self.run_it("setup", str(self.conf))
+        self.assertIn(f"[{self.conf}]", self.run_it("run", "--", "demo"))
+        self.conf.write_text("#\n# Made by a provider\n#\n[Interface]\nAddress = 192.0.2.1/32\n")
+        copy = self.home / "twinfin-tunnel.conf"
+        self.assertIn(f"[{copy}]", self.run_it("run", "--", "demo"))
+        self.assertEqual(copy.read_text(), "[Interface]\nAddress = 192.0.2.1/32\n")
+        self.assertEqual(copy.stat().st_mode & 0o777, 0o600)
+        self.run_it("uninstall")
+        self.assertFalse(copy.exists())
+
     def test_bad_input(self):
         self.run_it("setup", str(self.system / "demo.desktop"), code=1)
         self.run_it("setup", str(self.conf), "--channel", "muchtoolong", code=1)
