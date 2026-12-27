@@ -1,0 +1,942 @@
+#!/usr/bin/python3
+"""Twinfin: a second VPN channel for single apps, next to your main VPN.
+
+  twinfin                  show status            twinfin --json   status as JSON
+  twinfin tray             tray icon
+  twinfin setup FILE       use this WireGuard config   [--channel NAME] [--check URL]
+  twinfin add APP          always start APP through the channel   [--process NAME] [--force]
+  twinfin remove APP       undo "add"
+  twinfin list             apps that belong to the channel
+  twinfin run -- CMD ...   start a command through the channel once
+  twinfin open | close     keep the tunnel open without an app | stop doing so
+  twinfin install          tray icon, autostart, routing rule   [--no-root]
+  twinfin update           fetch the newest version from git
+  twinfin uninstall        remove everything Twinfin has created
+
+vopono builds the tunnel. Which apps use it is read from /proc/<pid>/ns/net and not
+from "vopono status": vopono 1.0.2 may list apps that ended in a hard shutdown.
+"""
+import argparse
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve()
+REPO = SCRIPT.parent
+HOME = Path.home()
+CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config")
+DATA_HOME = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local/share")
+CONFIG_FILE = CONFIG_HOME / "twinfin/config.json"
+APPS_DIR = DATA_HOME / "applications"
+BIN_LINK = HOME / ".local/bin/twinfin"
+DESKTOP_FILE = APPS_DIR / "twinfin.desktop"
+AUTOSTART = CONFIG_HOME / "autostart/twinfin.desktop"
+ICON_FILE = DATA_HOME / "icons/hicolor/scalable/apps/twinfin.svg"
+ROUTE_UNIT = Path(os.environ.get("TWINFIN_ROUTE_UNIT")  # only the tests set this
+                  or "/etc/systemd/system/twinfin-route.service")
+LOCK_FILE = Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()) / "twinfin.lock"
+NETNS_DIR = "/run/netns"
+MARKER = "X-Twinfin=true"
+BACKUP_SUFFIX = ".twinfin-backup"
+# Must answer with JSON that contains "ip". If it also contains "secured": true/false,
+# as the address check of some VPN providers does, that value is used as well.
+DEFAULT_CHECK = "https://ipinfo.io/json"
+# Placeholder process that keeps the tunnel open while no app uses it
+HOLDER = "sleep infinity"
+LOCAL_SECONDS = 5
+IP_SECONDS = 300
+UPDATE_SECONDS = 24 * 3600
+GERMAN = (os.environ.get("LC_ALL") or os.environ.get("LC_MESSAGES")
+          or os.environ.get("LANG") or "").startswith("de")
+
+
+def L(en, de):
+    return de if GERMAN else en
+
+
+class Problem(Exception):
+    """An error the user can act on; shown without a traceback."""
+
+
+# --- configuration ----------------------------------------------------------
+
+def load_config():
+    config = {"wireguard": "", "channel": "twin", "check": DEFAULT_CHECK, "apps": {}}
+    try:
+        config.update(json.loads(CONFIG_FILE.read_text()))
+    except FileNotFoundError:
+        pass
+    except ValueError as error:
+        raise Problem(L(f"{CONFIG_FILE} is not valid JSON: {error}",
+                        f"{CONFIG_FILE} ist kein gültiges JSON: {error}"))
+    return config
+
+
+def save_config(config):
+    CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = CONFIG_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n")
+    tmp.replace(CONFIG_FILE)
+
+
+def setup(args):
+    path = Path(args.file).expanduser().absolute()  # keep symlinks: they may be switched
+    if not path.is_file() or "[Interface]" not in path.read_text(errors="replace"):
+        raise Problem(L(f"{path} is not a WireGuard config.",
+                        f"{path} ist keine WireGuard-Konfiguration."))
+    config = load_config()
+    channel = args.channel or config["channel"]
+    # vopono names the interface <channel>-u<uid>_d; Linux allows 15 characters
+    if not re.fullmatch(r"[a-z][a-z0-9]*", channel) or len(f"{channel}-u{os.getuid()}_d") > 15:
+        raise Problem(L("Channel name: short, lower-case letters and digits only.",
+                        "Kanalname: kurz, nur Kleinbuchstaben und Ziffern."))
+    check = args.check or config["check"]
+    if not re.fullmatch(r"https://[^\s'\"]+", check):
+        raise Problem(L("--check needs an https:// address.",
+                        "--check braucht eine https://-Adresse."))
+    config.update(wireguard=str(path), channel=channel, check=check)
+    save_config(config)
+    if path.stat().st_mode & 0o077:
+        print(L(f"Note: others can read the key. Better: chmod 600 {path}",
+                f"Hinweis: Andere können den Schlüssel lesen. Besser: chmod 600 {path}"))
+    print(L("Saved: ", "Gespeichert: ") + str(CONFIG_FILE))
+
+
+def vopono_command(config, command):
+    if not config["wireguard"]:
+        raise Problem(L("No tunnel configured yet. Run: twinfin setup FILE.conf",
+                        "Noch kein Tunnel eingerichtet. Zuerst: twinfin setup DATEI.conf"))
+    return ["vopono", "exec", "--custom", config["wireguard"], "--protocol", "wireguard",
+            "--custom-netns-name", config["channel"], command]
+
+
+# --- status -----------------------------------------------------------------
+
+def read(path):
+    try:
+        with open(path, errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def processes():
+    """All readable processes: pid -> (network inode, name, parent pid)."""
+    result = {}
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            ns = int(os.readlink(f"/proc/{pid}/ns/net")[5:-1])
+        except (OSError, ValueError):
+            continue
+        stat = read(f"/proc/{pid}/stat")
+        if not stat:
+            continue
+        name = stat[stat.index("(") + 1:stat.rindex(")")]
+        state, ppid = stat[stat.rindex(")") + 2:].split()[:2]
+        if state != "Z":
+            result[int(pid)] = (ns, name, int(ppid))
+    return result
+
+
+def cmdline(pid):
+    return read(f"/proc/{pid}/cmdline").replace("\0", " ").strip()
+
+
+def traffic(pid, iface):
+    for line in read(f"/proc/{pid}/net/dev").splitlines():
+        name, _, rest = line.partition(":")
+        if name.strip() == iface:
+            values = rest.split()
+            return int(values[0]), int(values[8])
+    return None
+
+
+def local_state(config):
+    """State without any network access."""
+    procs = processes()
+    known = config["apps"]
+    channels = []
+    try:
+        names = sorted(n for n in os.listdir(NETNS_DIR) if n.endswith(f"-u{os.getuid()}"))
+    except OSError:
+        names = []
+    for name in names:
+        try:
+            inode = os.stat(f"{NETNS_DIR}/{name}").st_ino
+        except OSError:
+            continue
+        inside = {p: v for p, v in procs.items() if v[0] == inode}
+        apps, holders = {}, []
+        for pid, (_, comm, ppid) in sorted(inside.items()):
+            command = cmdline(pid)
+            if command == HOLDER:
+                holders.append(pid)
+            # main processes only, without our own IP lookup
+            elif ppid not in inside and config["check"] not in command:
+                apps.setdefault(known.get(comm, comm), []).append(pid)
+        channels.append({"name": name, "apps": apps, "holders": holders,
+                         "traffic": traffic(next(iter(inside)), name) if inside else None})
+    host = os.stat("/proc/self/ns/net").st_ino
+    outside = sorted({known[c] for ns, c, _ in procs.values() if ns == host and c in known})
+    return {"channels": channels, "outside": outside}
+
+
+def parse_ip(text):
+    data = json.loads(text[text.index("{"):text.rindex("}") + 1])
+    return {"ip": data["ip"], "city": data.get("city") or "",
+            "country": data.get("country") or "", "secured": data.get("secured")}
+
+
+def fetch_ip(config, channel=None):
+    """Public address; with channel, asked from inside that namespace."""
+    cmd = ["curl", "-4", "-s", "-m", "8", config["check"]]
+    if channel:
+        cmd = ["vopono", "exec", "--existing-netns", channel, shlex.join(cmd).replace("$", "$$")]
+    for attempt in range(2):  # a fresh tunnel sometimes needs a moment
+        if attempt:
+            time.sleep(3)
+        try:
+            return parse_ip(subprocess.run(cmd, capture_output=True, text=True, timeout=20,
+                                           stdin=subprocess.DEVNULL).stdout)
+        except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+            continue
+    return None
+
+
+def fetch_all(config, state):
+    """Addresses of the main connection (key "") and all open channels."""
+    keys = [""] + [c["name"] for c in state["channels"]]
+    with ThreadPoolExecutor() as pool:
+        return dict(zip(keys, pool.map(lambda k: fetch_ip(config, k or None), keys)))
+
+
+def judge(state, ips):
+    """(level, short text); level: off, wait, idle, ok, bad."""
+    if state["outside"]:
+        apps = ", ".join(state["outside"])
+        return "bad", L(f"{apps} is NOT using the second channel",
+                        f"{apps} läuft NICHT im zweiten Kanal")
+    if not state["channels"]:
+        return "off", L("Disconnected", "Getrennt")
+    main = ips.get("")
+    for c in state["channels"]:
+        if c["name"] not in ips:
+            return "wait", L("Checking …", "Wird geprüft …")
+        info = ips[c["name"]]
+        if not info:
+            return "bad", L("Tunnel has no connection", "Tunnel ohne Verbindung")
+        if info["secured"] is False:
+            return "bad", L("Address is not a VPN address", "IP gehört nicht zum VPN")
+        if info["secured"] is None and main and main["ip"] == info["ip"]:
+            return "bad", L("Same address as the main connection",
+                            "Gleiche IP wie die Hauptverbindung")
+    if any(c["apps"] for c in state["channels"]):
+        return "ok", L("Connected, in use", "Verbunden, in Benutzung")
+    return "idle", L("Connected, not in use", "Verbunden, nicht in Benutzung")
+
+
+def ip_text(info):
+    if not info:
+        return L("no connection", "keine Verbindung")
+    place = ", ".join(filter(None, (info["city"], info["country"])))
+    return f"{info['ip']} ({place})" if place else info["ip"]
+
+
+def size(n):
+    for unit in ("B", "KiB", "MiB"):
+        if n < 1024:
+            return f"{n:.0f} {unit}"
+        n /= 1024
+    return f"{n:.1f} GiB"
+
+
+def lines(state, ips):
+    """Lines shown in the terminal and in the menu."""
+    out = [L("Second channel: ", "Zweiter Kanal: ") + judge(state, ips)[1]]
+    for c in state["channels"]:
+        ip = ip_text(ips[c["name"]]) if c["name"] in ips else L("checking …", "wird abgefragt …")
+        out.append(f"   IP: {ip}")
+        out += [L("   App: ", "   Anwendung: ") + app for app in c["apps"]]
+        if c["traffic"]:
+            out.append(L("   Data", "   Daten")
+                       + f": ↓ {size(c['traffic'][0])}  ↑ {size(c['traffic'][1])}")
+    head = L("Main connection: ", "Hauptkanal: ")
+    if "" not in ips:
+        return out + [head + L("checking …", "wird abgefragt …")]
+    main = ips[""]
+    if not main:
+        return out + [head + L("offline", "nicht erreichbar")]
+    text = {True: L("VPN active", "VPN aktiv"), False: L("WITHOUT VPN", "OHNE VPN")}
+    out.append(head + text.get(main["secured"], "online"))
+    return out + [f"   IP: {ip_text(main)}"]
+
+
+# --- tunnel -----------------------------------------------------------------
+
+def open_tunnel(config):
+    """Opens the tunnel with a placeholder that keeps running without Twinfin."""
+    command = vopono_command(config, HOLDER)
+    if any(c["holders"] for c in local_state(config)["channels"]):
+        return
+    subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def close_tunnel(config):
+    """Ends the placeholder only; apps in the tunnel keep it open."""
+    for channel in local_state(config)["channels"]:
+        for pid in channel["holders"]:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+
+
+def run_app(config, command):
+    if not command:
+        raise Problem(L("What should I start?", "Was soll gestartet werden?"))
+    # vopono takes program and arguments as one string and expands $NAME; $$ is a literal $
+    argv = vopono_command(config, shlex.join(command).replace("$", "$$"))
+    os.execvp(argv[0], argv)
+
+
+# --- apps -------------------------------------------------------------------
+
+def desktop_dirs():
+    system = os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share"
+    return [APPS_DIR] + [Path(d) / "applications" for d in system.split(":") if d]
+
+
+def desktop_value(text, key):
+    """Value from the [Desktop Entry] group."""
+    group = text.partition("[Desktop Entry]")[2].split("\n[", 1)[0]
+    match = re.search(rf"^{re.escape(key)}\s*=\s*(.*)$", group, re.M)
+    return match.group(1).strip() if match else ""
+
+
+def find_app(query):
+    """Original .desktop file for an id ("firefox") or a name ("Firefox")."""
+    query = query.lower().removesuffix(".desktop")
+    exact, partial, seen = [], [], set()
+    for folder in desktop_dirs():
+        for path in sorted(folder.glob("*.desktop")):
+            text = path.read_text(errors="replace")
+            if path.name in seen or MARKER in text or path == DESKTOP_FILE:
+                continue
+            seen.add(path.name)
+            if desktop_value(text, "NoDisplay").lower() == "true":
+                continue
+            names = (path.stem.lower(), desktop_value(text, "Name").lower())
+            if query in names:
+                exact.append(path)
+            elif any(query in n for n in names):
+                partial.append(path)
+    found = exact or partial
+    if len(found) == 1:
+        return found[0]
+    if not found:
+        raise Problem(L(f"No app found for '{query}'.", f"Keine App zu '{query}' gefunden."))
+    raise Problem(L("Several apps match, use one of: ", "Mehrere Treffer, bitte genauer: ")
+                  + ", ".join(p.stem for p in found[:10]))
+
+
+def program_of(exec_line):
+    """Program name in an Exec line, without env and variables."""
+    words = shlex.split(exec_line)
+    while words and (os.path.basename(words[0]) == "env" or re.match(r"\w+=", words[0])):
+        words.pop(0)
+    return os.path.basename(words[0]) if words else ""
+
+
+def wrap_desktop(text, launcher):
+    """Copy of a .desktop file whose Exec lines go through Twinfin."""
+    out, group = [], ""
+    for line in text.splitlines():
+        if line.startswith("["):
+            group = line.strip()
+            out.append(line)
+            if group == "[Desktop Entry]":
+                out.append(MARKER)
+            continue
+        key = line.partition("=")[0].strip()
+        if key == "DBusActivatable":
+            continue  # would start the app outside the channel
+        if key == "Exec":
+            line = f"Exec={launcher} run -- {line.partition('=')[2].strip()}"
+        elif group == "[Desktop Entry]" and re.fullmatch(r"Name(\[.*\])?", key):
+            line += " (VPN)"
+        out.append(line)
+    return "\n".join(out) + "\n"
+
+
+def refresh_desktop():
+    if shutil.which("update-desktop-database"):
+        subprocess.run(["update-desktop-database", "-q", str(APPS_DIR)], check=False)
+
+
+def add_app(config, args):
+    vopono_command(config, "")  # fail early if no tunnel is configured
+    source = find_app(args.app)
+    target = APPS_DIR / source.name
+    own_file = source == target
+    if own_file:  # start from the packaged entry if the own file only shadows it
+        source = next((d / target.name for d in desktop_dirs()[1:]
+                       if (d / target.name).exists()), source)
+    text = source.read_text(errors="replace")
+    name, exec_line = desktop_value(text, "Name"), desktop_value(text, "Exec")
+    program = program_of(exec_line)
+    if program in ("flatpak", "snap"):
+        raise Problem(L("Flatpak and Snap apps are not supported.",
+                        "Flatpak- und Snap-Apps werden nicht unterstützt."))
+    if "vopono" in exec_line:
+        raise Problem(L("This entry already uses vopono.", "Der Eintrag nutzt schon vopono."))
+    process = (args.process or program)[:15]  # the kernel cuts names at 15 characters
+    APPS_DIR.mkdir(parents=True, exist_ok=True)
+    if own_file:
+        if not args.force:
+            raise Problem(L(f"{target} is your own file. With --force Twinfin replaces it "
+                            "and keeps a backup.",
+                            f"{target} ist eine eigene Datei von dir. Mit --force ersetzt "
+                            "Twinfin sie und legt eine Sicherung an."))
+        target.rename(f"{target}{BACKUP_SUFFIX}")
+    launcher = str(BIN_LINK if BIN_LINK.exists() else SCRIPT)
+    if re.search(r"[^\w/.-]", launcher):
+        launcher = f'"{launcher}"'
+    target.write_text(wrap_desktop(text, launcher))
+    config["apps"][process] = name
+    save_config(config)
+    refresh_desktop()
+    print(L(f"{name} now starts through the second channel (process: {process}).\n"
+            "Close it completely once if it is running. If it keeps running outside, "
+            "Twinfin turns red.",
+            f"{name} startet jetzt über den zweiten Kanal (Prozess: {process}).\n"
+            "Falls es gerade läuft, einmal ganz beenden. Läuft es am Kanal vorbei, "
+            "wird Twinfin rot."))
+
+
+def restore_desktop(path):
+    """Removes our .desktop copy and restores a backed-up original."""
+    path.unlink()
+    backup = Path(f"{path}{BACKUP_SUFFIX}")
+    if backup.exists():
+        backup.rename(path)
+
+
+def own_entries():
+    return [p for p in sorted(APPS_DIR.glob("*.desktop"))
+            if p != DESKTOP_FILE and MARKER in p.read_text(errors="replace")]
+
+
+def remove_app(config, args):
+    query = args.app.lower().removesuffix(".desktop")
+    for path in own_entries():
+        text = path.read_text(errors="replace")
+        name = desktop_value(text, "Name").removesuffix(" (VPN)")
+        if query in (path.stem.lower(), name.lower()):
+            restore_desktop(path)
+            config["apps"] = {k: v for k, v in config["apps"].items() if v != name}
+            save_config(config)
+            refresh_desktop()
+            print(L(f"{name} starts normally again.", f"{name} startet wieder normal."))
+            return
+    raise Problem(L(f"'{args.app}' was not added with Twinfin.",
+                    f"'{args.app}' wurde nicht mit Twinfin hinzugefügt."))
+
+
+# --- install, update, uninstall ---------------------------------------------
+
+def route_interface(config):
+    return f"{config['channel']}-u{os.getuid()}_d"
+
+
+def route_present(config):
+    rules = subprocess.run(["ip", "-4", "rule"], capture_output=True, text=True).stdout
+    return re.search(rf"iif {re.escape(route_interface(config))}\b", rules) is not None
+
+
+def route_unit(config):
+    ip = shutil.which("ip") or "/usr/sbin/ip"
+    rule = f"iif {route_interface(config)} lookup main pref 100"
+    return f"""[Unit]
+Description=Twinfin: route the second VPN channel outside the system-wide VPN
+After=network-pre.target
+Before=vopono.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# The encrypted packets of the second tunnel take the normal route instead of
+# going through the main VPN. The apps themselves stay inside the second tunnel.
+ExecStart={ip} -4 rule add {rule}
+ExecStop={ip} -4 rule del {rule}
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def sudo(*command):
+    prefix = [] if os.getuid() == 0 else ["sudo"]
+    if subprocess.run(prefix + list(command)).returncode:
+        raise Problem(L("Command failed: ", "Befehl fehlgeschlagen: ") + shlex.join(command))
+
+
+def install_route(config):
+    if ROUTE_UNIT.exists() and ROUTE_UNIT.read_text() == route_unit(config):
+        return
+    if not ROUTE_UNIT.exists() and route_present(config):
+        print(L("Routing rule already exists, leaving it alone.",
+                "Routing-Regel gibt es schon, ich lasse sie unverändert."))
+        return
+    print(L("The routing rule needs administrator rights:",
+            "Für die Routing-Regel sind Administratorrechte nötig:"))
+    if ROUTE_UNIT.exists():
+        sudo("systemctl", "disable", "--now", ROUTE_UNIT.name)
+    with tempfile.NamedTemporaryFile("w", suffix=".service") as tmp:
+        tmp.write(route_unit(config))
+        tmp.flush()
+        sudo("install", "-m", "644", tmp.name, str(ROUTE_UNIT))
+    sudo("systemctl", "daemon-reload")
+    sudo("systemctl", "enable", "--now", ROUTE_UNIT.name)
+
+
+def link(path, target):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink() or path.exists():
+        path.unlink()
+    path.symlink_to(target)
+
+
+def install(config, args):
+    link(BIN_LINK, SCRIPT)
+    ICON_FILE.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(REPO / "twinfin.svg", ICON_FILE)
+    APPS_DIR.mkdir(parents=True, exist_ok=True)
+    DESKTOP_FILE.write_text(f"""[Desktop Entry]
+Type=Application
+Name=Twinfin
+Comment=Shows the second VPN channel and its apps
+Comment[de]=Zeigt den zweiten VPN-Kanal und seine Programme
+Icon=twinfin
+Exec="{BIN_LINK}" tray
+Terminal=false
+Categories=Network;
+""")
+    link(AUTOSTART, DESKTOP_FILE)
+    refresh_desktop()
+    if not args.no_root:
+        install_route(config)
+    print(L("Twinfin is installed. The tray icon starts at login, or now with: twinfin tray",
+            "Twinfin ist eingerichtet. Das Symbol startet beim Anmelden, sofort mit: twinfin tray"))
+    if str(BIN_LINK.parent) not in os.environ.get("PATH", "").split(":"):
+        print(L(f"Note: {BIN_LINK.parent} is not in your PATH.",
+                f"Hinweis: {BIN_LINK.parent} ist nicht in deinem PATH."))
+
+
+def git(*args, timeout=60):
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    return subprocess.run(["git", "-C", str(REPO), *args], capture_output=True, text=True,
+                          timeout=timeout, env=env, stdin=subprocess.DEVNULL)
+
+
+def update_available():
+    """True if main on the server has commits that are missing here."""
+    try:
+        remote = git("ls-remote", "origin", "refs/heads/main", timeout=20).stdout.split()
+        return bool(remote) and git("merge-base", "--is-ancestor", remote[0], "HEAD").returncode != 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def tray_pid():
+    pid = read(LOCK_FILE).split("\n")[0].strip()
+    return int(pid) if pid.isdigit() and "twinfin" in cmdline(pid) else None
+
+
+def stop_tray():
+    pid = tray_pid()
+    if not pid:
+        return False
+    os.kill(pid, signal.SIGTERM)
+    for _ in range(50):
+        if not os.path.exists(f"/proc/{pid}"):
+            break
+        time.sleep(0.1)
+    LOCK_FILE.unlink(missing_ok=True)
+    return True
+
+
+def update():
+    before = git("rev-parse", "--short", "HEAD").stdout.strip()
+    if not before:
+        raise Problem(L("This copy was not installed with git.",
+                        "Diese Kopie wurde nicht mit git installiert."))
+    pull = git("pull", "--ff-only", "origin", "main", timeout=120)
+    if pull.returncode:
+        raise Problem(L("Update failed, nothing was changed:\n",
+                        "Update fehlgeschlagen, nichts wurde geändert:\n") + pull.stderr.strip())
+    after = git("rev-parse", "--short", "HEAD").stdout.strip()
+    if before == after:
+        print(L("Already up to date.", "Schon aktuell."))
+        return
+    print(git("log", "--oneline", f"{before}..{after}").stdout.strip())
+    subprocess.run([str(SCRIPT), "install", "--no-root"], check=True)
+    if stop_tray():
+        subprocess.Popen([str(SCRIPT), "tray"], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+
+
+def uninstall(config):
+    stop_tray()
+    close_tunnel(config)
+    for path in own_entries():
+        restore_desktop(path)
+    for path in (BIN_LINK, AUTOSTART, DESKTOP_FILE, ICON_FILE, CONFIG_FILE):
+        path.unlink(missing_ok=True)
+    refresh_desktop()
+    if not any(APPS_DIR.glob("*.desktop")):  # caches without any entry are leftovers
+        for name in ("mimeinfo.cache", "intent.cache"):
+            (APPS_DIR / name).unlink(missing_ok=True)
+    if ROUTE_UNIT.exists():
+        print(L("Removing the routing rule needs administrator rights:",
+                "Zum Entfernen der Routing-Regel sind Administratorrechte nötig:"))
+        sudo("systemctl", "disable", "--now", ROUTE_UNIT.name)
+        sudo("rm", str(ROUTE_UNIT))
+        sudo("systemctl", "daemon-reload")
+    print(L("Twinfin is removed.", "Twinfin ist entfernt."))
+    folder = CONFIG_FILE.parent
+    if folder.is_dir():
+        if any(folder.iterdir()):
+            print(L(f"Your own files are still in {folder}.",
+                    f"In {folder} liegen noch eigene Dateien von dir."))
+        else:
+            folder.rmdir()
+    print(L(f"Not touched: vopono and this folder. To delete it: rm -rf {shlex.quote(str(REPO))}",
+            f"Nicht angerührt: vopono und dieser Ordner. Löschen mit: "
+            f"rm -rf {shlex.quote(str(REPO))}"))
+
+
+# --- tray -------------------------------------------------------------------
+
+def tray(config):
+    try:
+        from PySide6.QtCore import QLockFile, QObject, QPointF, Qt, QTimer, Signal
+        from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
+        from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
+    except ImportError:
+        try:
+            from PyQt6.QtCore import QLockFile, QObject, QPointF, Qt, QTimer
+            from PyQt6.QtCore import pyqtSignal as Signal
+            from PyQt6.QtGui import QAction, QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
+            from PyQt6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
+        except ImportError:
+            raise Problem(L("The tray icon needs PySide6 or PyQt6.",
+                            "Das Symbol braucht PySide6 oder PyQt6."))
+
+    app = QApplication(sys.argv[:1])
+    app.setApplicationName("Twinfin")
+    app.setDesktopFileName("twinfin")
+    app.setQuitOnLastWindowClosed(False)
+    lock = QLockFile(str(LOCK_FILE))
+    lock.setStaleLockTime(0)
+    if not lock.tryLock(0):
+        raise Problem(L("Twinfin is already running.", "Twinfin läuft bereits."))
+
+    colors = {"off": "#9aa0a8", "wait": "#9aa0a8", "idle": "#f2b90f",
+              "ok": "#1fb866", "bad": "#e5443b"}
+
+    def icon(level):
+        """Two shark fins above a wave; red also gets an exclamation mark."""
+        pix = QPixmap(64, 64)
+        pix.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pix)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        color = QColor(colors[level])
+
+        def fin(x, base, w, h):
+            path = QPainterPath(QPointF(x, base))
+            path.cubicTo(x + w * .12, base - h * .55, x + w * .42, base - h * .95,
+                         x + w * .92, base - h)
+            path.cubicTo(x + w * .66, base - h * .66, x + w * .70, base - h * .28,
+                         x + w, base)
+            path.closeSubpath()
+            return path
+
+        p.fillPath(fin(3, 47, 40, 43), color)
+        if level == "bad":
+            p.setPen(QPen(color, 8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawLine(QPointF(54, 10), QPointF(54, 29))
+            p.drawPoint(QPointF(54, 43))
+        else:
+            p.fillPath(fin(39, 47, 23, 25), color)
+        p.setPen(QPen(color, 6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        wave = QPainterPath(QPointF(5, 57))
+        wave.cubicTo(14, 51, 23, 51, 32, 57)
+        wave.cubicTo(41, 63, 50, 63, 59, 57)
+        p.drawPath(wave)
+        p.end()
+        return QIcon(pix)
+
+    legend = "".join(
+        f'<tr><td><span style="color:{colors[k]}">■</span>&nbsp;</td>'
+        f"<td><b>{name}</b>&nbsp;&nbsp;</td><td>{text}</td></tr>" for k, name, text in (
+            ("off", L("Grey", "Grau"), L("disconnected", "getrennt, der zweite Kanal ist aus")),
+            ("idle", L("Yellow", "Gelb"), L("connected, but no app uses it",
+                                            "verbunden, aber kein Programm nutzt ihn")),
+            ("ok", L("Green", "Grün"), L("connected and in use", "verbunden und in Benutzung")),
+            ("bad", L("Red", "Rot"),
+             L("problem: no connection, wrong address, or a VPN app runs outside the channel",
+               "Problem: keine Verbindung, falsche IP, oder ein VPN-Programm läuft am "
+               "Kanal vorbei"))))
+
+    def about():
+        apps = ", ".join(sorted(set(load_config()["apps"].values())))
+        return "<h3>Twinfin</h3>" + L(
+            f"""<p>Two fins, two tunnels: next to the main VPN for the whole computer there is
+a second VPN channel for single apps ({apps or "none yet"}). Twinfin shows whether it is up,
+which address it has and who uses it.</p><table cellpadding="2">{legend}</table>
+<p>The tunnel opens with the first VPN app and closes with the last one. With "Keep tunnel
+open" it stays up without an app.</p>
+<p>Add an app: <code>twinfin add NAME</code><br>All commands: <code>twinfin --help</code></p>""",
+            f"""<p>Zwei Flossen, zwei Tunnel: Neben dem Haupt-VPN für den ganzen Rechner gibt es
+einen zweiten VPN-Kanal nur für einzelne Programme ({apps or "noch keine"}). Twinfin zeigt, ob
+er steht, welche IP er hat und wer ihn nutzt.</p><table cellpadding="2">{legend}</table>
+<p>Der Tunnel öffnet sich mit dem ersten VPN-Programm und schließt sich mit dem letzten. Mit
+„Tunnel offen halten“ bleibt er auch ohne Programm bestehen.</p>
+<p>Programm hinzufügen: <code>twinfin add NAME</code><br>
+Alle Befehle: <code>twinfin --help</code></p>""")
+
+    class Monitor(QObject):
+        fetched = Signal(object, object)
+        update_found = Signal(bool)
+
+        def __init__(self):
+            super().__init__()
+            self.icons = {k: icon(k) for k in colors}
+            self.menu = QMenu()
+            self.rows = []
+            self.sep = self.menu.addSeparator()
+            self.hold = self.menu.addAction(L("Keep tunnel open", "Tunnel offen halten"))
+            self.hold.setCheckable(True)
+            self.hold.triggered.connect(self.toggle_hold)
+            self.add(L("Refresh now", "Jetzt aktualisieren"), lambda: self.refresh(force=True))
+            self.about = self.add(L("About", "Info"), self.show_info)
+            self.add(L("Quit Twinfin", "Twinfin beenden"), app.quit)
+            self.item = QSystemTrayIcon(self.icons["wait"])
+            self.item.setContextMenu(self.menu)
+            self.pool = ThreadPoolExecutor(2)
+            self.info = self.update_row = self.key = self.level = self.shown = None
+            self.busy = self.pending = False
+            self.ips = {}
+            self.fetched.connect(self.on_fetched)
+            self.update_found.connect(self.on_update)
+            self.refresh()
+            self.item.show()
+            self.timers = []
+            for seconds, action in ((LOCAL_SECONDS, self.refresh),
+                                    (IP_SECONDS, lambda: self.refresh(force=True)),
+                                    (UPDATE_SECONDS, self.look_for_update)):
+                timer = QTimer(self)
+                timer.timeout.connect(action)
+                timer.start(seconds * 1000)
+                self.timers.append(timer)
+            QTimer.singleShot(30000, self.look_for_update)
+
+        def add(self, text, action):
+            row = self.menu.addAction(text)
+            row.triggered.connect(lambda *_: action())
+            return row
+
+        def toggle_hold(self, checked):
+            try:
+                (open_tunnel if checked else close_tunnel)(load_config())
+            except Problem as error:
+                self.notify(str(error))
+            QTimer.singleShot(2500, self.refresh)
+
+        def show_info(self):
+            if self.info is None:
+                self.info = QMessageBox()
+                self.info.setWindowTitle(L("About Twinfin", "Über Twinfin"))
+                self.info.setTextFormat(Qt.TextFormat.RichText)
+                self.info.setModal(False)
+            self.info.setText(about())
+            self.info.setIconPixmap(self.icons[self.level or "off"].pixmap(64, 64))
+            self.info.show()
+            self.info.raise_()
+
+        def look_for_update(self):
+            self.pool.submit(lambda: self.update_found.emit(update_available()))
+
+        def on_update(self, found):
+            if found and self.update_row is None:
+                self.update_row = QAction(L("Install update", "Update installieren"), self.menu)
+                self.update_row.triggered.connect(lambda *_: subprocess.Popen(
+                    [str(SCRIPT), "update"], start_new_session=True))
+                self.menu.insertAction(self.about, self.update_row)
+
+        def notify(self, text):
+            if shutil.which("notify-send"):
+                subprocess.Popen(["notify-send", "-a", "Twinfin", "-i", "twinfin", "Twinfin", text])
+
+        def refresh(self, force=False):
+            try:
+                self.config = load_config()  # picks up "twinfin add" while running
+            except Problem:
+                if not hasattr(self, "config"):
+                    raise
+            self.state = local_state(self.config)
+            key = tuple((c["name"], tuple(c["apps"])) for c in self.state["channels"])
+            if key != self.key:
+                self.key = key
+                used = {c["name"] for c in self.state["channels"]}
+                self.ips = {k: v for k, v in self.ips.items() if not k or k in used}
+                force = True
+            if force:
+                self.fetch()
+            self.show()
+
+        def fetch(self):
+            if self.busy:
+                self.pending = True
+                return
+            self.busy = True
+            config, state, key = self.config, self.state, self.key
+            self.pool.submit(lambda: self.fetched.emit(key, fetch_all(config, state)))
+
+        def on_fetched(self, key, ips):
+            self.busy = False
+            if key == self.key:
+                self.ips = ips
+            if self.pending or key != self.key:
+                self.pending = False
+                self.fetch()
+            elif None in ips.values():
+                QTimer.singleShot(20000, lambda: self.refresh(force=True))
+            self.show()
+
+        def show(self):
+            level, text = judge(self.state, self.ips)
+            content = lines(self.state, self.ips)
+            self.hold.setChecked(any(c["holders"] for c in self.state["channels"]))
+            if (level, content) == self.shown:
+                return
+            self.shown = (level, content)
+            while len(self.rows) < len(content):
+                row = QAction(self.menu)
+                row.setEnabled(False)
+                self.menu.insertAction(self.sep, row)
+                self.rows.append(row)
+            while len(self.rows) > len(content):
+                row = self.rows.pop()
+                self.menu.removeAction(row)
+                row.deleteLater()
+            for row, line in zip(self.rows, content):
+                row.setText(line)
+            self.item.setIcon(self.icons[level])
+            self.item.setToolTip("\n".join(content))
+            if level == "bad" and self.level != "bad":
+                self.notify(text)
+            self.level = level
+
+    # Python handles signals only while it runs; the timers above wake it up
+    signal.signal(signal.SIGTERM, lambda *_: app.quit())
+    signal.signal(signal.SIGINT, lambda *_: app.quit())
+    wake = QTimer()
+    wake.timeout.connect(lambda: None)
+    wake.start(500)
+    monitor = Monitor()
+    code = app.exec()
+    monitor.pool.shutdown(wait=False, cancel_futures=True)
+    return code
+
+
+# --- command line -----------------------------------------------------------
+
+def status(config, as_json):
+    state = local_state(config)
+    ips = fetch_all(config, state)
+    level, text = judge(state, ips)
+    if as_json:
+        print(json.dumps({"level": level, "text": text, **state, "main_ip": ips.pop(""),
+                          "channel_ips": ips}, ensure_ascii=False, indent=2))
+    else:
+        print("\n".join(lines(state, ips)))
+    return 1 if level == "bad" else 0
+
+
+def parse(argv):
+    parser = argparse.ArgumentParser(prog="twinfin", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter,
+                                     usage="twinfin [COMMAND]", add_help=False)
+    parser.add_argument("-h", "--help", action="store_true")
+    parser.add_argument("--json", action="store_true")
+    sub = parser.add_subparsers(dest="command")
+    for name in ("tray", "list", "open", "close", "update", "uninstall"):
+        sub.add_parser(name)
+    p = sub.add_parser("setup")
+    p.add_argument("file")
+    p.add_argument("--channel")
+    p.add_argument("--check")
+    p = sub.add_parser("add")
+    p.add_argument("app")
+    p.add_argument("--process")
+    p.add_argument("--force", action="store_true")
+    sub.add_parser("remove").add_argument("app")
+    sub.add_parser("run").add_argument("cmd", nargs=argparse.REMAINDER)
+    sub.add_parser("install").add_argument("--no-root", action="store_true")
+    return parser.parse_args(argv)
+
+
+def main():
+    args = parse(sys.argv[1:])
+    if args.help:
+        print(__doc__.strip())
+        return 0
+    if args.command == "setup":
+        return setup(args)
+    if args.command == "update":
+        return update()
+    config = load_config()
+    if args.command == "tray":
+        return tray(config)
+    if args.command == "add":
+        return add_app(config, args)
+    if args.command == "remove":
+        return remove_app(config, args)
+    if args.command == "list":
+        for process, name in sorted(config["apps"].items(), key=lambda x: x[1].lower()):
+            print(f"{name}  ({process})")
+        return 0
+    if args.command == "run":
+        return run_app(config, args.cmd[1:] if args.cmd[:1] == ["--"] else args.cmd)
+    if args.command == "open":
+        return open_tunnel(config)
+    if args.command == "close":
+        return close_tunnel(config)
+    if args.command == "install":
+        return install(config, args)
+    if args.command == "uninstall":
+        return uninstall(config)
+    return status(config, args.json)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Problem as problem:
+        sys.exit(f"twinfin: {problem}")
+    except FileNotFoundError as error:
+        if error.filename != "vopono":
+            raise
+        sys.exit(L("twinfin: vopono is not installed.", "twinfin: vopono ist nicht installiert."))
