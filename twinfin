@@ -41,8 +41,15 @@ BIN_LINK = HOME / ".local/bin/twinfin"
 DESKTOP_FILE = APPS_DIR / "twinfin.desktop"
 AUTOSTART = CONFIG_HOME / "autostart/twinfin.desktop"
 ICON_FILE = DATA_HOME / "icons/hicolor/scalable/apps/twinfin.svg"
-ROUTE_UNIT = Path(os.environ.get("TWINFIN_ROUTE_UNIT")  # only the tests set this
-                  or "/etc/systemd/system/twinfin-route.service")
+ETC = Path(os.environ.get("TWINFIN_ETC") or "/etc")  # only the tests set this
+ROUTE_UNIT = ETC / "systemd/system/twinfin-route.service"
+WG_PROFILE = ETC / "apparmor.d/wg"
+WG_LOCAL = ETC / "apparmor.d/local/wg"
+APPARMOR_ENABLED = (ETC / "enabled" if "TWINFIN_ETC" in os.environ
+                    else Path("/sys/module/apparmor/parameters/enabled"))
+# Newer Ubuntu versions let "wg" read /etc/wireguard only, but vopono hands it a
+# temporary file: https://github.com/jamesmcm/vopono/issues/317
+WG_RULE = "owner /tmp/.tmp?????? r, # added by Twinfin for vopono"
 LOCK_FILE = Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()) / "twinfin.lock"
 CLEAN_COPY = LOCK_FILE.with_name("twinfin-tunnel.conf")
 NETNS_DIR = "/run/netns"
@@ -325,6 +332,9 @@ def close_tunnel(config):
 def run_app(config, command):
     if not command:
         raise Problem(L("What should I start?", "Was soll gestartet werden?"))
+    if apparmor_pending():
+        print(L("AppArmor still blocks the tunnel. Run once: twinfin install",
+                "AppArmor sperrt den Tunnel noch. Einmal ausführen: twinfin install"), file=sys.stderr)
     # vopono takes program and arguments as one string and expands $NAME; $$ is a literal $
     argv = vopono_command(config, shlex.join(command).replace("$", "$$"))
     os.execvp(argv[0], argv)
@@ -522,12 +532,55 @@ def install_route(config):
             "Für die Routing-Regel sind Administratorrechte nötig:"))
     if ROUTE_UNIT.exists():
         sudo("systemctl", "disable", "--now", ROUTE_UNIT.name)
-    with tempfile.NamedTemporaryFile("w", suffix=".service") as tmp:
-        tmp.write(route_unit(config))
-        tmp.flush()
-        sudo("install", "-m", "644", tmp.name, str(ROUTE_UNIT))
+    write_as_root(ROUTE_UNIT, route_unit(config))
     sudo("systemctl", "daemon-reload")
     sudo("systemctl", "enable", "--now", ROUTE_UNIT.name)
+
+
+def write_as_root(path, text):
+    with tempfile.NamedTemporaryFile("w") as tmp:
+        tmp.write(text)
+        tmp.flush()
+        sudo("install", "-D", "-m", "644", tmp.name, str(path))
+
+
+def apparmor_active():
+    return WG_PROFILE.exists() and read(APPARMOR_ENABLED).startswith("Y")
+
+
+def apparmor_pending():
+    return apparmor_active() and WG_RULE not in read(WG_LOCAL)
+
+
+def reload_apparmor():
+    if apparmor_active():
+        sudo("apparmor_parser", "-r", str(WG_PROFILE))
+
+
+def install_apparmor():
+    if not apparmor_pending():
+        return
+    print(L("AppArmor blocks vopono's WireGuard file. Allowing it needs administrator rights:",
+            "AppArmor sperrt die WireGuard-Datei von vopono. Für die Ausnahme sind "
+            "Administratorrechte nötig:"))
+    before = read(WG_LOCAL)
+    write_as_root(WG_LOCAL, before + ("\n" if before and not before.endswith("\n") else "")
+                  + WG_RULE + "\n")
+    reload_apparmor()
+
+
+def uninstall_apparmor():
+    before = read(WG_LOCAL)
+    if WG_RULE not in before:
+        return
+    print(L("Removing the AppArmor exception needs administrator rights:",
+            "Zum Entfernen der AppArmor-Ausnahme sind Administratorrechte nötig:"))
+    rest = before.replace(WG_RULE + "\n", "")
+    if rest.strip():
+        write_as_root(WG_LOCAL, rest)
+    else:
+        sudo("rm", str(WG_LOCAL))
+    reload_apparmor()
 
 
 def link(path, target):
@@ -555,7 +608,11 @@ Categories=Network;
     link(AUTOSTART, DESKTOP_FILE)
     refresh_desktop()
     if not args.no_root:
+        install_apparmor()
         install_route(config)
+    elif apparmor_pending():
+        print(L("AppArmor still blocks the tunnel. Run once: twinfin install",
+                "AppArmor sperrt den Tunnel noch. Einmal ausführen: twinfin install"))
     print(L("Twinfin is installed. The tray icon starts at login, or now with: twinfin tray",
             "Twinfin ist eingerichtet. Das Symbol startet beim Anmelden, sofort mit: twinfin tray"))
     if str(BIN_LINK.parent) not in os.environ.get("PATH", "").split(":"):
@@ -628,6 +685,7 @@ def uninstall(config):
     if not any(APPS_DIR.glob("*.desktop")):  # caches without any entry are leftovers
         for name in ("mimeinfo.cache", "intent.cache"):
             (APPS_DIR / name).unlink(missing_ok=True)
+    uninstall_apparmor()
     if ROUTE_UNIT.exists():
         print(L("Removing the routing rule needs administrator rights:",
                 "Zum Entfernen der Routing-Regel sind Administratorrechte nötig:"))

@@ -86,7 +86,7 @@ class CommandLine(unittest.TestCase):
     def run_it(self, *args, code=0):
         env = {"HOME": str(self.home), "PATH": f"{self.home}/bin:{os.environ['PATH']}", "LC_ALL": "C",
                "XDG_DATA_DIRS": str(self.system.parent), "XDG_RUNTIME_DIR": str(self.home),
-               "TWINFIN_ROUTE_UNIT": str(self.home / "no-unit")}
+               "TWINFIN_ETC": str(self.home / "etc")}
         done = subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True, env=env)
         self.assertEqual(done.returncode, code, done.stdout + done.stderr)
         return done.stdout + done.stderr
@@ -142,6 +142,36 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(copy.stat().st_mode & 0o777, 0o600)
         self.run_it("uninstall")
         self.assertFalse(copy.exists())
+
+    def test_root_parts_are_installed_and_removed(self):
+        for name, body in (("sudo", 'exec "$@"'), ("systemctl", "exit 0"), ("apparmor_parser", 'echo "$@" >> "$HOME/parser.log"'),
+                           ("ip", "exit 0")):
+            fake = self.home / "bin" / name
+            fake.write_text(f"#!/bin/sh\n{body}\n")
+            fake.chmod(0o755)
+        profile, local = self.home / "etc/apparmor.d/wg", self.home / "etc/apparmor.d/local/wg"
+        unit = self.home / "etc/systemd/system/twinfin-route.service"
+        local.parent.mkdir(parents=True)
+        profile.write_text("profile wg {}\n")
+        self.run_it("setup", str(self.conf))
+        self.assertNotIn("AppArmor", self.run_it("run", "--", "demo"))  # not active in the kernel
+        (self.home / "etc/enabled").write_text("Y\n")
+        for own in (None, "/own/rule r,\n"):
+            if own:
+                local.write_text(own)
+            self.run_it("setup", str(self.conf))
+            self.assertIn("AppArmor still blocks", self.run_it("run", "--", "demo"))
+            self.assertIn("AppArmor still blocks", self.run_it("install", "--no-root"))
+            self.run_it("install")
+            self.run_it("install")
+            self.assertEqual(local.read_text(), (own or "") + tf.WG_RULE + "\n")
+            self.assertIn("lookup main pref 100", unit.read_text())
+            self.assertNotIn("AppArmor", self.run_it("run", "--", "demo"))
+            self.run_it("uninstall")
+            self.assertEqual(local.read_text() if local.exists() else None, own)
+            self.assertFalse(unit.exists())
+        # loaded once per install and once per uninstall
+        self.assertEqual((self.home / "parser.log").read_text(), f"-r {profile}\n" * 4)
 
     def test_bad_input(self):
         self.run_it("setup", str(self.system / "demo.desktop"), code=1)

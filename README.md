@@ -40,7 +40,7 @@ chmod 600 ~/.config/twinfin/tunnel.conf
 ```
 
 **2. Install.** The script also installs vopono and Qt for Python if they are missing. It asks for
-your password for that and for one routing rule.
+your password for that, for one routing rule and, on newer Ubuntu versions, for an AppArmor exception.
 
 ```sh
 git clone https://github.com/frruit/twinfin.git ~/.local/share/twinfin
@@ -100,7 +100,10 @@ you add `--force`, and then `twinfin remove` restores them.
 2. `twinfin run` calls `vopono exec`. All apps share one namespace and one tunnel.
 3. The service `twinfin-route.service` adds `ip rule add iif <channel>_d lookup main`. Without it,
    the second tunnel would run *inside* the main VPN.
-4. The tray icon compares `/proc/<pid>/ns/net` of your processes with the namespace.
+4. Newer Ubuntu versions only let `wg` read files in `/etc/wireguard`. One line in
+   `/etc/apparmor.d/local/wg` lets it read the temporary file vopono creates
+   ([vopono issue 317](https://github.com/jamesmcm/vopono/issues/317)).
+5. The tray icon compares `/proc/<pid>/ns/net` of your processes with the namespace.
 
 ## Uninstall
 
@@ -109,7 +112,7 @@ twinfin uninstall
 rm -rf ~/.local/share/twinfin
 ```
 
-This restores the original app entries and removes the routing rule. Your WireGuard file stays in
+This restores the original app entries and removes the routing rule and the AppArmor exception. Your WireGuard file stays in
 `~/.config/twinfin`, and vopono stays installed: `sudo pacman -Rns vopono-bin` or
 `sudo apt remove vopono`.
 

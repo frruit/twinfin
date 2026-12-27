@@ -36,7 +36,8 @@ chmod 600 ~/.config/twinfin/tunnel.conf
 ```
 
 **2. Installieren.** Das Skript installiert auch vopono und Qt für Python, falls sie fehlen. Dafür
-und für eine Routing-Regel fragt es nach deinem Passwort.
+für eine Routing-Regel und bei neueren Ubuntu-Versionen für eine AppArmor-Ausnahme fragt es nach
+deinem Passwort.
 
 ```sh
 git clone https://github.com/frruit/twinfin.git ~/.local/share/twinfin
@@ -99,6 +100,6 @@ twinfin uninstall
 rm -rf ~/.local/share/twinfin
 ```
 
-Das stellt die ursprünglichen Starter wieder her und entfernt die Routing-Regel. Deine
+Das stellt die ursprünglichen Starter wieder her und entfernt Routing-Regel und AppArmor-Ausnahme. Deine
 WireGuard-Datei bleibt in `~/.config/twinfin`, und vopono bleibt installiert. Entfernen kannst du es
 mit `sudo pacman -Rns vopono-bin` oder `sudo apt remove vopono`.
